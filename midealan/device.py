@@ -567,7 +567,17 @@ class MideaDevice:
         except SocketException:  # refresh_status exception
             _LOGGER.debug("[%s] Connect socket exception", self._device_id)
         except NoSupportedProtocol:  # refresh_status exception
-            _LOGGER.warning("[%s] No supported query protocol", self._device_id)
+            # Expected standby for power-save devices (issue #307), else a fault.
+            if self._power_save_silence_expected():
+                _LOGGER.debug(
+                    "[%s] No query answered (power-save/standby), will retry",
+                    self._device_id,
+                )
+            else:
+                _LOGGER.warning(
+                    "[%s] No supported query protocol",
+                    self._device_id,
+                )
         except Exception as e:
             _LOGGER.exception(
                 "[%s] Unknown error during connect device",
@@ -1490,24 +1500,37 @@ class MideaDevice:
                         error_count = 0
                         timeout_count = 0
                         continue
-                if self._cloud_only:
-                    # Over the cloud this is routinely transient: the lazy login
-                    # may not have completed yet, or the cloud briefly returned
-                    # no synchronous answer. _cloud_probe_protocol retries with
-                    # backoff, so log it quietly (and tagged) instead of asking
-                    # the user to report a bug the way the LAN path does.
-                    _LOGGER.debug(
-                        "[%s][cloud] no reply to %s yet; will retry",
-                        self._device_id,
-                        cmds,
-                    )
-                else:
-                    _LOGGER.warning(
-                        "[%s] all the query cmds failed %s, please report bug",
-                        self._device_id,
-                        cmds,
-                    )
+                # Nothing answered: log why, then raise so the caller reconnects.
+                self._log_all_queries_failed(cmds)
                 raise NoSupportedProtocol
+
+    def _log_all_queries_failed(self, cmds: list) -> None:
+        """Log why every query went unanswered before raising NoSupportedProtocol.
+
+        Cloud probes and power-save appliances (issue #307) are expected
+        transient silences, logged quietly; anything else is a reportable fault.
+        """
+        if self._cloud_only:
+            # Transient over the cloud (lazy login not done / no sync answer);
+            # _cloud_probe_protocol retries, so log quietly, not as a bug.
+            _LOGGER.debug(
+                "[%s][cloud] no reply to %s yet; will retry",
+                self._device_id,
+                cmds,
+            )
+        elif self._power_save_silence_expected():
+            # Expected standby, not a missing protocol (issue #307); see the hook.
+            _LOGGER.debug(
+                "[%s] no query answered; appliance appears to be in "
+                "power-save/standby, will retry",
+                self._device_id,
+            )
+        else:
+            _LOGGER.warning(
+                "[%s] all the query cmds failed %s, please report bug",
+                self._device_id,
+                cmds,
+            )
 
     def pre_process_message(self, msg: bytearray) -> bool:
         """Pre process message."""
@@ -1772,6 +1795,17 @@ class MideaDevice:
 
     def _defer_query(self, _cmd: MessageRequest) -> None:
         """Record a device-specific deferred query after a repeated timeout."""
+
+    def _power_save_silence_expected(self) -> bool:
+        """Return whether all-probe silence is an expected standby state.
+
+        Default False logs the silence as a missing/unknown protocol. A subclass
+        whose appliance keeps TCP + auth up but answers no query while asleep
+        overrides this to True so it is logged quietly instead. Control flow is
+        unchanged either way: NoSupportedProtocol still raises and the connect
+        loop reconnects with backoff, recovering on wake. See issue #307.
+        """
+        return False
 
     def build_query_fallback(self) -> list:
         """Build an alternative query family to probe before giving up.
